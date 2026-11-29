@@ -1,34 +1,16 @@
 """Vibration trend classification and onset estimation.
 
-Reads one JSON line {"timestamps": [...], "values": [...]} per .in file in
-MAKEFUN_INPUT_DIR (default /input) and writes one JSON line
-{"label": ..., "onset_time": ...} per matching .out file in
-MAKEFUN_OUTPUT_DIR (default /output). Python 3.13 standard library only.
-
-Method (all in log10 amplitude, which makes multiplicative baselines,
-floors and steps additive):
-  1. Drop low inactive ("floor") readings: the tight low cluster separated
-     from the active levels by a clear gap and sitting at an absolutely low
-     level.  The remaining readings are the "active" readings.
-  2. Drop isolated sensor glitches (a point far from both of its neighbours,
-     which agree with each other) from level estimation only; glitches still
-     count as active readings for the insufficient-data rules.
-  3. Rules A / B: fewer than 15 active readings, or an active span under
-     14 days, is insufficient_data regardless of shape.
-  4. Scan time-binned medians for a confirmed change (at least 6 readings
-     spanning 10 days before onset, at least 7 spanning 14 days after):
-     a spike is an elevation that recovers at least halfway toward the
-     baseline; otherwise a significant level shift is a step when the new
-     level is flat and a sustained rise when it keeps climbing.
-  5. With no confirmed change, a clear upward departure confined to the
-     last 2-5 elevated readings is rule C insufficient_data (a decaying
-     restart transient, a return to an earlier high regime, or a lone
-     glitch does not trigger it); otherwise no_change.
-  6. Onset is refined on the raw active points around the coarse change
-     with a least-squares two-segment scan (constant/constant for a step,
-     constant/linear for a rise, threshold crossing for a spike) and
-     reported as the midpoint of the bracketing readings.
-Deterministic: no randomness, no wall clock, fixed float formatting.
+Reads one JSON line {"timestamps": [...], "values": [...]} from
+MAKEFUN_INPUT_DIR (default /input), writes {"label": ...,
+"onset_time": ...} to MAKEFUN_OUTPUT_DIR (default /output).
+Log10 amplitude. Drops low inactive floor readings and isolated
+glitches (glitches still count for rules A/B). Rules A/B: <15 active
+readings or span <14 days -> insufficient_data. A confirmed change
+needs >=6 readings spanning >=10 days before onset and >=7 spanning
+>=14 days after, measured on the ELEVATED post-onset group. Rule C:
+a 2-5 reading elevated tail with midpoint <7 days -> insufficient.
+Onset for a rise is the baseline departure, found by extrapolating
+the fitted rise line back to the baseline level. Deterministic.
 """
 
 import bisect
@@ -101,20 +83,29 @@ def flag_glitches(t, y, sig):
     bad = [False] * n
     thr = max(0.30, 8.0 * sig)
     spread = max(0.20, 5.0 * sig)
-    for i in range(n):
-        nb = []
-        if i >= 2:
-            nb.append(y[i - 2])
-        if i >= 1:
-            nb.append(y[i - 1])
-        if i + 1 < n:
-            nb.append(y[i + 1])
-        if i + 2 < n:
-            nb.append(y[i + 2])
-        if len(nb) < 2:
+    # interior points: median of 4 neighbours = (sum-min-max)/2, no lists
+    for i in range(2, n - 2):
+        a, b, c, d = y[i - 2], y[i - 1], y[i + 1], y[i + 2]
+        mn = a if a < b else b
+        if c < mn:
+            mn = c
+        if d < mn:
+            mn = d
+        mx = a if a > b else b
+        if c > mx:
+            mx = c
+        if d > mx:
+            mx = d
+        if mx - mn > spread:
             continue
-        if max(nb) - min(nb) > spread:
-            continue  # transition region: do not flag
+        if abs(y[i] - 0.5 * (a + b + c + d - mn - mx)) > thr:
+            bad[i] = True
+    for i in (0, 1, n - 2, n - 1):
+        if i < 0 or i >= n:
+            continue
+        nb = y[max(0, i - 2):i] + y[i + 1:i + 3]
+        if len(nb) < 2 or max(nb) - min(nb) > spread:
+            continue
         nb.sort()
         m = len(nb)
         mid = nb[m // 2] if m % 2 else 0.5 * (nb[m // 2 - 1] + nb[m // 2])
@@ -282,26 +273,48 @@ def classify(t_all, v_all):
                 pz = pe / se if se > 0 else 99.0
                 if best_spike is None or pz > best_spike[0]:
                     best_spike = (pz, s, mpre, peak, bl[pk][0])
+    # A confirmed change must rest on the ELEVATED post-onset group
+    # itself (>=6 readings spanning >=14 days), not on the post-split
+    # gate on the elevated group, not the post-split segment
+    if best is not None:
+        _, s, d, mpre, _ = best
+        t0 = 0.5 * (bl[s - 1][4] + bl[s][3])
+        thr = mpre + 0.5 * d
+        el = [tt for tt, yy in zip(tc, yc) if tt >= t0 and yy > thr]
+        if len(el) < 6 or el[-1] - el[0] < 14.0:
+            best = None
     if best_spike is not None:
         s = best_spike[1]
         mpre, peak = best_spike[2], best_spike[3]
-        # sustained elevation in the raw points after the split?
         t0 = 0.5 * (bl[s - 1][4] + bl[s][3])
-        # sustained = a run of consecutive elevated readings (a noise
-        # bin has isolated highs scattered over weeks, not a run).
+        # run of consecutive elevated readings (a noise bin has none)
         half = mpre + 0.5 * (peak - mpre)
         run = 0
         run_start = None
+        run_y = []
         best_run = (0, 0.0)
+        best_y = []
         for tt, yy in zip(tc, yc):
             if tt >= t0 and yy > half:
                 if run == 0:
                     run_start = tt
+                    run_y = []
                 run += 1
-                best_run = max(best_run, (run, tt - run_start))
+                run_y.append(yy)
+                if (run, tt - run_start) > best_run:
+                    best_run = (run, tt - run_start)
+                    best_y = run_y
             else:
                 run = 0
-        if best_run[0] >= 3 and best_run[1] >= 1.5:
+        # a decaying restart transient is not a spike (short run
+        # falling steadily from the first reading, not holding)
+        decay = False
+        if best_run[0] >= 3 and best_run[1] < 4.0 and len(best_y) >= 3:
+            h = len(best_y) // 2
+            if med(best_y[:h]) - med(best_y[h:]) > 0.08 \
+                    and best_y[0] - best_y[-1] > 0.12:
+                decay = True
+        if best_run[0] >= 3 and best_run[1] >= 1.5 and not decay:
             on = spike_onset(tc, yc, t0, mpre, peak, best_spike[4])
             return "spike_recovery", on
     if best is not None:
@@ -346,6 +359,7 @@ def classify(t_all, v_all):
             else:
                 mpre, _ = early_level(tc, yc, span)
                 on = rise_refine(tc, yc, on, mpre)
+                on = rise_extend(tc, yc, on, mpre)
             return "sustained_rise", on
         on = cross_onset(tc, yc, t0, span, best[2], step=True)
         if on is None:
@@ -443,6 +457,49 @@ def rise_refine(tc, yc, on, mpre):
         return on
     t_line = (base + 0.02 - (my - slope * mt)) / slope
     return clamp(t_line, on - 10.0, on)
+
+
+def _ols(t, y, a, b):
+    """OLS (slope, intercept) of y on t over [a, b], or None."""
+    i = bisect.bisect_left(t, a)
+    j = bisect.bisect_right(t, b)
+    pts = list(zip(t[i:j], y[i:j]))
+    if len(pts) < 4:
+        return None
+    k = len(pts)
+    mt = sum(p[0] for p in pts) / k
+    my = sum(p[1] for p in pts) / k
+    den = sum((p[0] - mt) ** 2 for p in pts)
+    if den <= 0:
+        return None
+    sl = sum((p[0] - mt) * (p[1] - my) for p in pts) / den
+    return sl, my - sl * mt
+
+
+def rise_extend(tc, yc, on, mpre):
+    """Pull a slow-rise onset back to the baseline departure: fit the
+    rise line over 45 days from the crossing, extrapolate to the
+    baseline, then re-fit twice so a two-stage rise uses its early
+    slope.  A steep rise is left alone."""
+    r = _ols(tc, yc, on, on + 45.0)
+    if r is None or r[0] >= 0.010:
+        return on
+    t = max(on - 45.0, min(on, (mpre - r[1]) / r[0]))
+    prev = None
+    for _ in range(2):
+        r2 = _ols(tc, yc, t + 3.0, t + 28.0)
+        if r2 is None or r2[0] <= 0.001:
+            break
+        # a refit slope collapsing vs the previous refit is noise
+        if prev is not None and r2[0] < 0.7 * prev:
+            break
+        prev = r2[0]
+        t2 = max(on - 45.0, min(t, (mpre - r2[1]) / r2[0]))
+        t2 = max(t - 12.0, t2)
+        if abs(t2 - t) < 0.5:
+            return t2
+        t = t2
+    return t
 
 
 def _window(tc, yc, t0, span):
