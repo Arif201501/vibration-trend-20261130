@@ -360,7 +360,8 @@ def classify(t_all, v_all):
                 mpre, _ = early_level(tc, yc, span)
                 on = rise_refine(tc, yc, on, mpre)
                 on = rise_extend(tc, yc, on, mpre)
-            on = rise_hybrid(tc, yc, t0, span, sig, on)
+            on_h = rise_hybrid(tc, yc, t0, span, sig, on)
+            on = on_h if on_h != on else rise_age(tc, yc, on)
             return "sustained_rise", on
         on = cross_onset(tc, yc, t0, span, best[2], step=True)
         if on is None:
@@ -723,31 +724,56 @@ def power_score_at(tc, yc, t0, span, tau, b0win=25.0):
     return _pow_cand(P, tc, yc, a0, b1, k, tau, b0win)
 
 
-def elev_z(tc, yc, tau, sig):
-    """Mean elevation of [tau, tau+15] over the local baseline
-    [tau-25, tau), in SE units: is the data actually rising right
-    after the candidate onset?"""
-    a1 = bisect.bisect_left(tc, tau - 25.0)
+def early_elev(tc, yc, tau):
+    """Mean elevation of [tau+8, tau+20] over the local baseline
+    [tau-30, tau): is the data actually rising soon after the
+    candidate onset?  A quadratic rise is near-flat at first, so the
+    window starts 8 days out, where it is already detectable."""
+    a1 = bisect.bisect_left(tc, tau - 30.0)
     b1 = bisect.bisect_left(tc, tau)
-    a2 = b1
-    b2 = bisect.bisect_right(tc, tau + 15.0)
+    a2 = bisect.bisect_left(tc, tau + 8.0)
+    b2 = bisect.bisect_right(tc, tau + 20.0)
     if b1 - a1 < 4 or b2 - a2 < 3:
         return 0.0
-    m1 = sum(yc[a1:b1]) / (b1 - a1)
-    m2 = sum(yc[a2:b2]) / (b2 - a2)
-    se = sig * (1.0 / (b1 - a1) + 1.0 / (b2 - a2)) ** 0.5
-    return (m2 - m1) / se if se > 0 else 0.0
+    return sum(yc[a2:b2]) / (b2 - a2) - med(yc[a1:b1])
+
+
+def rise_age(tc, yc, on):
+    """Pull a late crossing back: the level AT on above the local
+    pre-rise baseline, over the post-onset slope.  The level is the
+    mean of [on-2, on+3] (needs >=2 readings, so a gap there means no
+    correction); the baseline is the median of [on-40, on-15].  Only
+    a clearly elevated level fires -- a crossing at the true onset
+    sits at baseline level, so it is left alone.  A fast post-onset
+    slope means the crossing was already prompt, so no correction
+    there either.  The pull is capped at 8 days."""
+    a = bisect.bisect_left(tc, on - 2.0)
+    b = bisect.bisect_right(tc, on + 3.0)
+    if b - a < 2:
+        return on
+    c = bisect.bisect_left(tc, on - 40.0)
+    d = bisect.bisect_left(tc, on - 15.0)
+    if d - c < 6:
+        return on
+    lvl = sum(yc[a:b]) / (b - a) - med(yc[c:d])
+    if lvl <= 0.025:
+        return on
+    r = _ols(tc, yc, on, on + 15.0)
+    if r is None or r[0] <= 0 or r[0] > 0.007:
+        return on
+    return on - min(lvl / r[0], 8.0)
 
 
 def rise_hybrid(tc, yc, t0, span, sig, on_c):
     """Pick between the crossing-based onset (on_c) and the power-scan
-    onset (on_s).  The scan wins only when the crossing is
-    demonstrably wrong: the scan is >5 days earlier (a decelerating
-    rise the line extrapolation overshot), or >8 days earlier with a
-    convex (p=1.5 or 2) scan fit that is clearly better (R > 1.15)
-    and real elevation right after the scan onset (ez > 0.3) -- the
-    slow first stage of an accelerating rise.  Otherwise the crossing,
-    which is exact on a drifting baseline, is kept."""
+    onset (on_s).  The scan wins only when the data shows a real
+    departure starting at on_s: the fitted rise is already visible
+    8-20 days after on_s (early_elev), and the score valley is steep
+    on its early side (a tau deep in flat baseline has a flat valley,
+    because the parabola can hide there; a true accelerating onset
+    does not).  Near the crossing the scan needs only that evidence;
+    far from it, it must also beat the crossing's score clearly (R).
+    A scan just next to the crossing wins on its score alone."""
     if on_c is None:
         on_s, _, _ = power_scan(tc, yc, t0, span)
         return on_s if on_s is not None else t0
@@ -757,11 +783,20 @@ def rise_hybrid(tc, yc, t0, span, sig, on_c):
     gap = on_c - on_s
     if gap < -5.0:
         return on_s
-    if gap > 8.0 and p_s in (1.5, 2.0):
-        sc_c, _ = power_score_at(tc, yc, t0, span, on_c)
-        if sc_c is not None and sc_c / sc_s > 1.15:
-            if elev_z(tc, yc, on_s, sig) > 0.3:
-                return on_s
+    sc_c, _ = power_score_at(tc, yc, t0, span, on_c)
+    if sc_c is None:
+        return on_c
+    R = sc_c / sc_s
+    ee = early_elev(tc, yc, on_s)
+    if -5.0 <= gap <= 3.0 and R < 1.10 and ee > 0.02:
+        return on_s
+    if p_s in (1.5, 2.0) and ee > 0.012:
+        sc_e, _ = power_score_at(tc, yc, t0, span, on_s - 12.0)
+        steep = sc_e is not None and sc_e / sc_s > 1.16
+        if 3.0 < gap <= 10.0 and steep:
+            return on_s
+        if gap > 10.0 and R > 1.15 and steep:
+            return on_s
     return on_c
 
 
