@@ -360,6 +360,7 @@ def classify(t_all, v_all):
                 mpre, _ = early_level(tc, yc, span)
                 on = rise_refine(tc, yc, on, mpre)
                 on = rise_extend(tc, yc, on, mpre)
+            on = rise_hybrid(tc, yc, t0, span, sig, on)
             return "sustained_rise", on
         on = cross_onset(tc, yc, t0, span, best[2], step=True)
         if on is None:
@@ -480,11 +481,13 @@ def rise_extend(tc, yc, on, mpre):
     """Pull a slow-rise onset back to the baseline departure: fit the
     rise line over 45 days from the crossing, extrapolate to the
     baseline, then re-fit twice so a two-stage rise uses its early
-    slope.  A steep rise is left alone."""
+    slope.  A steep rise is left alone.  The refit is two-directional:
+    a later refit (a decelerating rise whose early line extrapolates
+    too early) is accepted, not clamped away."""
     r = _ols(tc, yc, on, on + 45.0)
     if r is None or r[0] >= 0.010:
         return on
-    t = max(on - 45.0, min(on, (mpre - r[1]) / r[0]))
+    t = max(on - 45.0, min(on + 45.0, (mpre - r[1]) / r[0]))
     prev = None
     for _ in range(2):
         r2 = _ols(tc, yc, t + 3.0, t + 28.0)
@@ -494,7 +497,7 @@ def rise_extend(tc, yc, on, mpre):
         if prev is not None and r2[0] < 0.7 * prev:
             break
         prev = r2[0]
-        t2 = max(on - 45.0, min(t, (mpre - r2[1]) / r2[0]))
+        t2 = max(on - 45.0, min(on + 45.0, (mpre - r2[1]) / r2[0]))
         t2 = max(t - 12.0, t2)
         if abs(t2 - t) < 0.5:
             return t2
@@ -585,6 +588,181 @@ def rise_onset(tc, yc, t0, span):
         return step_onset(tc, yc, t0, span)
     k = best[1]
     return 0.5 * (t[k - 1] + t[k])
+
+
+def _pow_window(tc, yc, t0, span):
+    """Window [t0-W, t0+W] (W capped at 400 d so 30k readings stay fast)
+    with prefix sums of t, t^2, t^3, t^4, y, t*y, t^2*y, y^2.
+    Returns (P, a0, b1) or (None, None, None)."""
+    W = min(max(90.0, 0.4 * span), 400.0)
+    a0 = bisect.bisect_left(tc, t0 - W)
+    b1 = bisect.bisect_right(tc, t0 + W)
+    m = b1 - a0
+    if m < 20:
+        return None, None, None
+    P = [[0.0] * (m + 1) for _ in range(8)]
+    for i in range(m):
+        ti = tc[a0 + i]
+        yi = yc[a0 + i]
+        t2 = ti * ti
+        P[0][i + 1] = P[0][i] + ti
+        P[1][i + 1] = P[1][i] + t2
+        P[2][i + 1] = P[2][i] + t2 * ti
+        P[3][i + 1] = P[3][i] + t2 * t2
+        P[4][i + 1] = P[4][i] + yi
+        P[5][i + 1] = P[5][i] + ti * yi
+        P[6][i + 1] = P[6][i] + t2 * yi
+        P[7][i + 1] = P[7][i] + yi * yi
+    return P, a0, b1
+
+
+def _pow_cand(P, tc, yc, a0, b1, k, tau, b0win=25.0):
+    """Change-point score at split k (local index, tau = midpoint):
+    pre = constant at the local baseline (mean of [tau-b0win, tau)),
+    post = b0 + A*(t-tau)**p, best p in {0.5, 1, 1.5, 2}, A > 0.
+    Score = pre mean SSE + post mean SSE.  Returns (score, p)."""
+    Pt, P2, P3, P4, Py, Pty, P2y, Py2 = P
+    m = b1 - a0
+    npre, npost = k, m - k
+    la = bisect.bisect_left(tc, tau - b0win, a0, a0 + k) - a0
+    if k - la < 6:
+        la = 0
+    b0 = (Py[k] - Py[la]) / (k - la)
+    sse_pre = (Py2[k] - Py2[0]) - 2.0 * b0 * (Py[k] - Py[0]) + k * b0 * b0
+    S0 = npost
+    S1 = (Pt[m] - Pt[k]) - tau * S0
+    S2 = (P2[m] - P2[k]) - 2.0 * tau * (Pt[m] - Pt[k]) + tau * tau * S0
+    S3 = (P3[m] - P3[k]) - 3.0 * tau * (P2[m] - P2[k]) \
+        + 3.0 * tau * tau * (Pt[m] - Pt[k]) - tau ** 3 * S0
+    S4 = (P4[m] - P4[k]) - 4.0 * tau * (P3[m] - P3[k]) \
+        + 6.0 * tau * tau * (P2[m] - P2[k]) \
+        - 4.0 * tau ** 3 * (Pt[m] - Pt[k]) + tau ** 4 * S0
+    Sty = (Pty[m] - Pty[k]) - tau * (Py[m] - Py[k]) - b0 * S1
+    St2y = (P2y[m] - P2y[k]) - 2.0 * tau * (Pty[m] - Pty[k]) \
+        + tau * tau * (Py[m] - Py[k]) - b0 * S2
+    Syy = (Py2[m] - Py2[k]) - 2.0 * b0 * (Py[m] - Py[k]) + S0 * b0 * b0
+    best = None
+    bestp = None
+    if S2 > 0:  # p = 1, exact moments
+        A = Sty / S2
+        if A > 0:
+            best, bestp = (Syy - A * Sty) / S0, 1.0
+    if S4 > 0:  # p = 2, exact moments
+        A = St2y / S4
+        if A > 0:
+            s = (Syy - A * St2y) / S0
+            if best is None or s < best:
+                best, bestp = s, 2.0
+    # p = 0.5, 1.5: no closed-form moments; a subsample (first 8 post
+    # points + a stride sample, <= 96) is exact on small series and a
+    # fair mean-SSE estimate on large ones
+    idx = list(range(k, min(m, k + 8)))
+    if npost > 8:
+        stride = max(1, (npost - 8) // 88)
+        idx += list(range(k + 8, m, stride))
+    for p in (0.5, 1.5):
+        swz = sww = z2 = 0.0
+        for i in idx:
+            u = tc[a0 + i] - tau
+            z = yc[a0 + i] - b0
+            w = u ** p
+            swz += w * z
+            sww += w * w
+            z2 += z * z
+        if sww > 0:
+            A = swz / sww
+            if A > 0:
+                s = (z2 - A * swz) / len(idx)
+                if best is None or s < best:
+                    best, bestp = s, p
+    if best is None:
+        return None, None
+    return sse_pre / npre + max(0.0, best), bestp
+
+
+def power_scan(tc, yc, t0, span, b0win=25.0):
+    """Best change point of the anchored power family (tau, p, score).
+    The power family (u**0.5 .. u**2) fits a slow first stage that a
+    fixed-threshold crossing misses (accelerating rise) and a concave
+    rise that a straight-line extrapolation overshoots (decelerating
+    rise), without assuming the rise is linear."""
+    P, a0, b1 = _pow_window(tc, yc, t0, span)
+    if P is None:
+        return None, None, None
+    m = b1 - a0
+    best = None
+    last_tau = -1e18
+    for k in range(1, m):
+        tau = 0.5 * (tc[a0 + k - 1] + tc[a0 + k])
+        if tau > t0 + 10.0 or tau - last_tau < 1.0:
+            continue
+        last_tau = tau
+        if k < 6 or tc[a0 + k - 1] - tc[a0] < 10.0:
+            continue
+        if m - k < 7 or tc[b1 - 1] - tc[a0 + k] < 14.0:
+            continue
+        sc, p = _pow_cand(P, tc, yc, a0, b1, k, tau, b0win)
+        if sc is not None and (best is None or sc < best[0]):
+            best = (sc, tau, p)
+    if best is None:
+        return None, None, None
+    return best[1], best[2], best[0]
+
+
+def power_score_at(tc, yc, t0, span, tau, b0win=25.0):
+    """The same change-point score evaluated at one given tau."""
+    P, a0, b1 = _pow_window(tc, yc, t0, span)
+    if P is None:
+        return None, None
+    m = b1 - a0
+    k = bisect.bisect_left(tc, tau, a0, b1) - a0
+    if k < 6 or k >= m or m - k < 7:
+        return None, None
+    if tc[a0 + k - 1] - tc[a0] < 10.0 or tc[b1 - 1] - tc[a0 + k] < 14.0:
+        return None, None
+    return _pow_cand(P, tc, yc, a0, b1, k, tau, b0win)
+
+
+def elev_z(tc, yc, tau, sig):
+    """Mean elevation of [tau, tau+15] over the local baseline
+    [tau-25, tau), in SE units: is the data actually rising right
+    after the candidate onset?"""
+    a1 = bisect.bisect_left(tc, tau - 25.0)
+    b1 = bisect.bisect_left(tc, tau)
+    a2 = b1
+    b2 = bisect.bisect_right(tc, tau + 15.0)
+    if b1 - a1 < 4 or b2 - a2 < 3:
+        return 0.0
+    m1 = sum(yc[a1:b1]) / (b1 - a1)
+    m2 = sum(yc[a2:b2]) / (b2 - a2)
+    se = sig * (1.0 / (b1 - a1) + 1.0 / (b2 - a2)) ** 0.5
+    return (m2 - m1) / se if se > 0 else 0.0
+
+
+def rise_hybrid(tc, yc, t0, span, sig, on_c):
+    """Pick between the crossing-based onset (on_c) and the power-scan
+    onset (on_s).  The scan wins only when the crossing is
+    demonstrably wrong: the scan is >5 days earlier (a decelerating
+    rise the line extrapolation overshot), or >8 days earlier with a
+    convex (p=1.5 or 2) scan fit that is clearly better (R > 1.15)
+    and real elevation right after the scan onset (ez > 0.3) -- the
+    slow first stage of an accelerating rise.  Otherwise the crossing,
+    which is exact on a drifting baseline, is kept."""
+    if on_c is None:
+        on_s, _, _ = power_scan(tc, yc, t0, span)
+        return on_s if on_s is not None else t0
+    on_s, p_s, sc_s = power_scan(tc, yc, t0, span)
+    if on_s is None or sc_s is None:
+        return on_c
+    gap = on_c - on_s
+    if gap < -5.0:
+        return on_s
+    if gap > 8.0 and p_s in (1.5, 2.0):
+        sc_c, _ = power_score_at(tc, yc, t0, span, on_c)
+        if sc_c is not None and sc_c / sc_s > 1.15:
+            if elev_z(tc, yc, on_s, sig) > 0.3:
+                return on_s
+    return on_c
 
 
 def spike_onset(tc, yc, t0, mpre, peak, tpeak=None):
