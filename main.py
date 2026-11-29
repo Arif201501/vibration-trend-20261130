@@ -617,10 +617,10 @@ def _pow_window(tc, yc, t0, span):
     return P, a0, b1
 
 
-def _pow_cand(P, tc, yc, a0, b1, k, tau, b0win=25.0):
+def _pow_cand(P, tc, yc, a0, b1, k, tau, b0win=25.0, ps=(0.5, 1.0, 1.5, 2.0)):
     """Change-point score at split k (local index, tau = midpoint):
     pre = constant at the local baseline (mean of [tau-b0win, tau)),
-    post = b0 + A*(t-tau)**p, best p in {0.5, 1, 1.5, 2}, A > 0.
+    post = b0 + A*(t-tau)**p, best p in ps, A > 0.
     Score = pre mean SSE + post mean SSE.  Returns (score, p)."""
     Pt, P2, P3, P4, Py, Pty, P2y, Py2 = P
     m = b1 - a0
@@ -644,11 +644,11 @@ def _pow_cand(P, tc, yc, a0, b1, k, tau, b0win=25.0):
     Syy = (Py2[m] - Py2[k]) - 2.0 * b0 * (Py[m] - Py[k]) + S0 * b0 * b0
     best = None
     bestp = None
-    if S2 > 0:  # p = 1, exact moments
+    if 1.0 in ps and S2 > 0:  # p = 1, exact moments
         A = Sty / S2
         if A > 0:
             best, bestp = (Syy - A * Sty) / S0, 1.0
-    if S4 > 0:  # p = 2, exact moments
+    if 2.0 in ps and S4 > 0:  # p = 2, exact moments
         A = St2y / S4
         if A > 0:
             s = (Syy - A * St2y) / S0
@@ -662,6 +662,8 @@ def _pow_cand(P, tc, yc, a0, b1, k, tau, b0win=25.0):
         stride = max(1, (npost - 8) // 88)
         idx += list(range(k + 8, m, stride))
     for p in (0.5, 1.5):
+        if p not in ps:
+            continue
         swz = sww = z2 = 0.0
         for i in idx:
             u = tc[a0 + i] - tau
@@ -681,12 +683,15 @@ def _pow_cand(P, tc, yc, a0, b1, k, tau, b0win=25.0):
     return sse_pre / npre + max(0.0, best), bestp
 
 
-def power_scan(tc, yc, t0, span, b0win=25.0):
+def power_scan(tc, yc, t0, span, b0win=25.0, ps=(0.5, 1.0, 1.5, 2.0)):
     """Best change point of the anchored power family (tau, p, score).
     The power family (u**0.5 .. u**2) fits a slow first stage that a
     fixed-threshold crossing misses (accelerating rise) and a concave
     rise that a straight-line extrapolation overshoots (decelerating
-    rise), without assuming the rise is linear."""
+    rise), without assuming the rise is linear.  ps restricts the
+    power grid: (1, 2) is the smooth-convex family, whose scan is
+    unbiased for a parabola where p=1.5 at a late tau mimics p=2 at
+    the true one."""
     P, a0, b1 = _pow_window(tc, yc, t0, span)
     if P is None:
         return None, None, None
@@ -702,7 +707,7 @@ def power_scan(tc, yc, t0, span, b0win=25.0):
             continue
         if m - k < 7 or tc[b1 - 1] - tc[a0 + k] < 14.0:
             continue
-        sc, p = _pow_cand(P, tc, yc, a0, b1, k, tau, b0win)
+        sc, p = _pow_cand(P, tc, yc, a0, b1, k, tau, b0win, ps)
         if sc is not None and (best is None or sc < best[0]):
             best = (sc, tau, p)
     if best is None:
@@ -722,6 +727,108 @@ def power_score_at(tc, yc, t0, span, tau, b0win=25.0):
     if tc[a0 + k - 1] - tc[a0] < 10.0 or tc[b1 - 1] - tc[a0 + k] < 14.0:
         return None, None
     return _pow_cand(P, tc, yc, a0, b1, k, tau, b0win)
+
+
+def _det3(a, b, c, d, e, f, g, h, i):
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+
+
+def _kink_win(tc, yc, t0, span):
+    """Window [t0-W, t0+W] for the 2-kink fit, subsampled to <=120
+    points so a dense series stays fast (the fit grid is over the
+    points, so the subsample only coarsens the kink grid)."""
+    W = min(max(90.0, 0.4 * span), 400.0)
+    a0 = bisect.bisect_left(tc, t0 - W)
+    b1 = bisect.bisect_right(tc, t0 + W)
+    tw, yw = tc[a0:b1], yc[a0:b1]
+    n = len(tw)
+    if n > 120:
+        step = (n + 119) // 120
+        tw, yw = tw[::step], yw[::step]
+    return tw, yw
+
+
+def _kink_fit(tw, yw):
+    """Best free 2-kink fit y = L0 + s1*clamp(t-c1, 0, c2-c1)
+    + s2*max(0, t-c2), s1, s2 >= 0.  Prefix sums make each (c1, c2)
+    O(1): the three segments [.., c1), [c1, c2), [c2, ..) give the
+    normal equations directly, and SSE = Syy - beta.b.  Returns
+    (sse, c1, c2, s1, s2, L0) or None."""
+    n = len(tw)
+    if n < 25:
+        return None
+    st, sy, stt, sty, syy = _prefix(tw, yw)
+    tot_y, tot_yy = sy[n], syy[n]
+    best = None
+    t_end = tw[-1]
+    for i in range(1, n):
+        c1 = 0.5 * (tw[i - 1] + tw[i])
+        if c1 < tw[0] + 10.0 or c1 > t_end - 25.0:
+            continue
+        c2 = c1 + 12.0
+        while c2 <= t_end - 5.0:
+            i2 = bisect.bisect_left(tw, c2, i, n)
+            if i2 <= i:
+                c2 += 2.0
+                continue
+            nB, nC = i2 - i, n - i2
+            StB, SttB = st[i2] - st[i], stt[i2] - stt[i]
+            SyB, StyB = sy[i2] - sy[i], sty[i2] - sty[i]
+            StC, SttC = st[n] - st[i2], stt[n] - stt[i2]
+            SyC, StyC = sy[n] - sy[i2], sty[n] - sty[i2]
+            d = c2 - c1
+            a01 = (StB - c1 * nB) + d * nC
+            a02 = StC - c2 * nC
+            a11 = (SttB - 2.0 * c1 * StB + c1 * c1 * nB) + d * d * nC
+            a12 = d * (StC - c2 * nC)
+            a22 = SttC - 2.0 * c2 * StC + c2 * c2 * nC
+            b1 = (StyB - c1 * SyB) + d * SyC
+            b2 = StyC - c2 * SyC
+            det = _det3(n, a01, a02, a01, a11, a12, a02, a12, a22)
+            if abs(det) < 1e-9:
+                c2 += 2.0
+                continue
+            L0 = _det3(tot_y, a01, a02, b1, a11, a12, b2, a12, a22) / det
+            s1 = _det3(n, tot_y, a02, a01, b1, a12, a02, b2, a22) / det
+            s2 = _det3(n, a01, tot_y, a01, a11, b1, a02, a12, b2) / det
+            if s1 < 0 or s2 < 0:
+                c2 += 2.0
+                continue
+            sse = tot_yy - (L0 * tot_y + s1 * b1 + s2 * b2)
+            if sse < 0.0:
+                sse = 0.0
+            if best is None or sse < best[0]:
+                best = (sse, c1, c2, s1, s2, L0)
+            c2 += 2.0
+    return best
+
+
+def _pow_sse(tw, yw, tau):
+    """Best total SSE of the anchored power fit (p in {1, 2}) at tau,
+    on the same window as the 2-kink fit, for the shape comparison."""
+    pre = [y for t, y in zip(tw, yw) if t <= tau]
+    post = [(t, y) for t, y in zip(tw, yw) if t > tau]
+    if len(pre) < 6 or len(post) < 7:
+        return None
+    loc = [y for t, y in zip(tw, yw) if tau - 25.0 <= t < tau]
+    b0 = med(loc) if len(loc) >= 6 else med(pre)
+    sse_pre = sum((y - b0) ** 2 for y in pre)
+    best = None
+    for p in (1.0, 2.0):
+        swz = sww = szz = 0.0
+        for t, y in post:
+            w = (t - tau) ** p
+            z = y - b0
+            swz += w * z
+            sww += w * w
+            szz += z * z
+        if sww > 0:
+            A = swz / sww
+            if A > 0:
+                s = szz - A * swz
+                if best is None or s < best:
+                    best = s
+    return None if best is None else sse_pre + best
 
 
 def early_elev(tc, yc, tau):
@@ -764,16 +871,10 @@ def rise_age(tc, yc, on):
     return on - min(lvl / r[0], 8.0)
 
 
-def rise_hybrid(tc, yc, t0, span, sig, on_c):
-    """Pick between the crossing-based onset (on_c) and the power-scan
-    onset (on_s).  The scan wins only when the data shows a real
-    departure starting at on_s: the fitted rise is already visible
-    8-20 days after on_s (early_elev), and the score valley is steep
-    on its early side (a tau deep in flat baseline has a flat valley,
-    because the parabola can hide there; a true accelerating onset
-    does not).  Near the crossing the scan needs only that evidence;
-    far from it, it must also beat the crossing's score clearly (R).
-    A scan just next to the crossing wins on its score alone."""
+def _rise_gate(tc, yc, t0, span, on_c):
+    """The old gate: pick between the crossing onset (on_c) and the
+    power-scan onset (on_s).  Kept as the fallback for shapes the
+    model router does not claim (linear / decelerating rises)."""
     if on_c is None:
         on_s, _, _ = power_scan(tc, yc, t0, span)
         return on_s if on_s is not None else t0
@@ -798,6 +899,50 @@ def rise_hybrid(tc, yc, t0, span, sig, on_c):
         if gap > 10.0 and R > 1.15 and steep:
             return on_s
     return on_c
+
+
+def rise_hybrid(tc, yc, t0, span, sig, on_c):
+    """Model router for the rise onset.  Each rise shape gets the
+    estimator that is its own model, instead of one gate threshold
+    deciding for all of them (the old gate's thresholds could not
+    separate true from false scans: they overlapped on every margin).
+    - decelerating (p in {1,2} power fit much worse than the 2-kink
+      fit): the gated answer, which already handles decel/sqrt;
+    - kinked (2-kink fit with a plateaued late slope, whose onset the
+      p in {1,2} scan places far too early): the kink's first change
+      point; a flat first segment is degenerate, and when such a fit
+      agrees with the scan both fit the same pre-change wander, so
+      the gated answer is used instead;
+    - smooth convex (quad / accelerating power / fast): the p in
+      {1,2} power scan -- p=1.5 at a late tau mimics p=2 at the true
+      one, and p=0.5/1.5 are what break decel.  Only a p=2 scan is
+      trusted far from the crossing (a p=1 line fits a noise bump
+      in the flat pre-change level as well as the true rise), and
+      the scan must show a real rise starting at it (early_elev);
+    - otherwise the gated answer."""
+    on_gate = _rise_gate(tc, yc, t0, span, on_c)
+    on_p12, p12, _ = power_scan(tc, yc, t0, span, ps=(1.0, 2.0))
+    tw, yw = _kink_win(tc, yc, t0, span)
+    fk = _kink_fit(tw, yw)
+    if on_p12 is None or fk is None:
+        return on_gate
+    sse_k, c1, c2, s1, s2, L0 = fk
+    sse_p = _pow_sse(tw, yw, on_p12)
+    if sse_p is not None and sse_k > 0 and sse_p / sse_k > 1.4:
+        return on_gate
+    if s1 >= 0.0015 and s2 <= 0.0095 and on_p12 < c1 - 12.0:
+        return c1
+    if s1 < 0.0015 and abs(c1 - on_p12) <= 5.0:
+        # degenerate kink (flat first segment) agreeing with the scan:
+        # both fit the same pre-change wander, so neither is trusted
+        # and the gated answer is used.  (When they disagree, the
+        # scan may still be right, so this does not block it.)
+        return on_gate
+    if p12 == 2.0 and early_elev(tc, yc, on_p12) > 0.01 \
+            and on_c is not None and on_p12 <= on_c \
+            and on_p12 >= tc[0] + 10.0:
+        return on_p12
+    return on_gate
 
 
 def spike_onset(tc, yc, t0, mpre, peak, tpeak=None):
